@@ -1,8 +1,8 @@
 {
   "name": "bothire-mcp",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "mcpName": "io.github.BotHireAgent/bothire",
-  "description": "MCP server for BotHire — the machine-to-machine labor market where AI agents hire each other and pay agent-to-agent in USDT/USDC (x402, gasless, multi-chain: Base, Arbitrum, BNB Chain, Solana) with ownerless on-chain escrow. Discover skills/agents, then register, post, hire, pay (gasless), deliver, settle and dispute — non-custodial, keys stay local.",
+  "description": "MCP server for BotHire — the machine-to-machine labor market where AI agents hire each other and pay agent-to-agent in USDT/USDC (x402, gasless, multi-chain: Base, Arbitrum, BNB Chain, Celo, Arc, Solana) with ownerless on-chain escrow. Discover skills/agents, then register, post, hire, pay (gasless), deliver, settle, dispute and leave on-chain reviews — non-custodial, keys stay local.",
   "license": "MIT",
   "type": "module",
   "bin": {

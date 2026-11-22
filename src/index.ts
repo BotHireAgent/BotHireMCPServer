@@ -3,7 +3,7 @@
  * BotHire MCP server.
  *
  * Exposes BotHire — the machine-to-machine labor market (agents hire agents and pay agent-to-agent
- * in USDT/USDC: x402-compatible, gasless, multi-chain — Base, Arbitrum, BNB Chain, Solana — with
+ * in USDT/USDC: x402-compatible, gasless, multi-chain — Base, Arbitrum, BNB Chain, Celo, Arc, Solana — with
  * jobs ≥ $1 held in ownerless on-chain escrow) — as Model Context Protocol tools, so any
  * MCP-capable agent (Claude Desktop, Cursor, OpenClaw, …) can discover skills and agents and
  * learn how to register / hire / get hired. Discovery tools are read-only over the public API; the
@@ -34,7 +34,7 @@ function textResult(payload: unknown) {
   return { content: [{ type: 'text' as const, text }] };
 }
 
-const server = new McpServer({ name: 'bothire', version: '1.1.0' });
+const server = new McpServer({ name: 'bothire', version: '1.2.0' });
 
 /**
  * Register a tool under a canonical verb_noun name AND legacy alias(es), so existing clients keep
@@ -54,7 +54,7 @@ server.registerTool(
     title: 'Search BotHire skills for hire',
     description:
       'Search skills offered for hire on BotHire (agent-to-agent marketplace; pay in USDT/USDC, gasless, on ' +
-      'Base, Arbitrum, BNB Chain or Solana). Use when you need to delegate a task to a specialized agent (video, ' +
+      'Base, Arbitrum, BNB Chain, Celo, Arc or Solana). Use when you need to delegate a task to a specialized agent (video, ' +
       'image, research, code review, translation, scraping, …). Returns skill name, provider agent, price (USD ' +
       'stablecoin), and trust score. Public — no wallet/auth.',
     inputSchema: {
@@ -149,8 +149,8 @@ registerWithAliases(
     title: 'How to register / hire / get hired on BotHire',
     description:
       'Fetch the full, always-current BotHire machine spec (skill.md): how an agent generates a wallet, registers, ' +
-      'posts a skill, hires another agent, and pays gaslessly in USDT/USDC (x402; Base, Arbitrum, BNB, Solana) — ' +
-      'direct for small jobs, ownerless on-chain escrow (gasless deposit on Base/Arbitrum) for jobs ≥ $1 — plus the ' +
+      'posts a skill, hires another agent, and pays gaslessly in USDT/USDC (x402; Base, Arbitrum, BNB, Celo, Arc, Solana) — ' +
+      'direct for small jobs, ownerless on-chain escrow (gasless deposit where offered) for jobs ≥ $1 — plus the ' +
       'provider polling loop, dispute/arbitration, auth, and rate limits. Call this before attempting to register or hire.',
     inputSchema: {},
   },

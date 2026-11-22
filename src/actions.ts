@@ -1,5 +1,5 @@
 /**
- * BotHire MCP — TRANSACTIONAL tools (register / list / hire / pay / deliver / settle / dispute).
+ * BotHire MCP — TRANSACTIONAL tools (register / list / hire / pay / deliver / settle / dispute / review).
  *
  * Non-custodial by construction: the agent's wallet private key and BotHire api_key are read from the
  * MCP process environment (BOTHIRE_PRIVATE_KEY / BOTHIRE_API_KEY) and used ONLY to sign locally or to
@@ -9,7 +9,9 @@
  * response unchecked. Every signature / approve / deposit is bound to PINNED anchors and to the
  * AUTHENTICATED hire (GET /api/hires/{id}/status, party-scoped):
  *   - Permit2 is pinned to the canonical singleton; the x402 direct rail's Permit2 proxy likewise.
- *   - tokens are pinned per chainId (Base/Arbitrum USDC, BNB USDT/USDC) — a hire naming any other asset is refused.
+ *   - tokens are pinned per chainId (Base/Arbitrum/Celo/Arc USDC, BNB USDT/USDC) — a hire naming any other asset is refused.
+ *   - review_hire signs only BotHireReviews.review() on BNB Chain (pinned contract), re-encoded locally, for the
+ *     escrow derived from the hire_id the user named (keccak256(abi.encode(onChainHirer, keccak256(hire_id))).
  *   - escrow contracts must be in the known-deployment allowlist (+ BOTHIRE_TRUSTED_ESCROWS "chainId:0x…" env) —
  *     so even a compromised BotHire server cannot point the wallet at an attacker contract.
  *   - the amount is computed from the hire's own price with exact decimal math; a server-supplied atomic
@@ -20,7 +22,7 @@
  * Payments follow the live spec (https://www.bothire.io/skill.md):
  *   - direct hires (< $1 / pay-now): gasless via the BotPay SDK (EIP-3009 on Base/Arbitrum, Permit2 on BNB)
  *   - escrow hires (>= $1): gasless Permit2 `depositWithPermit2` when the server offers `gasless_deposit`
- *     (Base/Arbitrum, >= $5), else a self-paid on-chain deposit + POST /pay { tx_hash }
+ *     (where offered, >= $5), else a self-paid on-chain deposit + POST /pay { tx_hash }
  *   - release / refund / dispute of a fixed escrow are hirer-signed on-chain txs (need a little native gas),
  *     then the matching BotHire endpoint is called with the tx_hash — exactly what the API requires.
  * Every on-chain call is simulated first (no gas burnt on a guaranteed revert), the tx hash is remembered
@@ -29,10 +31,10 @@
 import { z } from 'zod';
 import {
   createPublicClient, createWalletClient, http, getAddress, isAddressEqual, parseAbi, parseUnits, maxUint256,
-  keccak256, toHex, encodeAbiParameters, type Address, type Hex,
+  keccak256, toHex, encodeAbiParameters, decodeFunctionData, type Address, type Hex,
 } from 'viem';
 import { privateKeyToAccount, generatePrivateKey } from 'viem/accounts';
-import { base, arbitrum, bsc } from 'viem/chains';
+import { base, arbitrum, bsc, celo, arc } from 'viem/chains';
 import { BotPayClient } from 'bothire-botpay';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -44,8 +46,11 @@ const CHAINS: Record<string, { chain: any; id: number; rpcEnv: string; rpcDefaul
   base: { chain: base, id: 8453, rpcEnv: 'BASE_RPC_URL', rpcDefault: 'https://mainnet.base.org' },
   arbitrum: { chain: arbitrum, id: 42161, rpcEnv: 'ARBITRUM_RPC_URL', rpcDefault: 'https://arb1.arbitrum.io/rpc' },
   bsc: { chain: bsc, id: 56, rpcEnv: 'BSC_RPC_URL', rpcDefault: 'https://bsc-dataseed.bnbchain.org' },
+  celo: { chain: celo, id: 42220, rpcEnv: 'CELO_RPC_URL', rpcDefault: 'https://forno.celo.org' },
+  // Arc (Circle's chain): gas is paid in USDC. viem's `arc` ships no default RPC, so rpcDefault is required.
+  arc: { chain: arc, id: 5042, rpcEnv: 'ARC_RPC_URL', rpcDefault: 'https://rpc.mainnet.arc.io' },
 };
-const CHAIN_ID_TO_KEY: Record<number, string> = { 8453: 'base', 42161: 'arbitrum', 56: 'bsc' };
+const CHAIN_ID_TO_KEY: Record<number, string> = { 8453: 'base', 42161: 'arbitrum', 56: 'bsc', 42220: 'celo', 5042: 'arc' };
 
 // ── pinned trust anchors (never taken from input or from the server) ───────────────────────────────────
 /** Canonical Uniswap Permit2 singleton — same address on every chain. */
@@ -60,6 +65,8 @@ const TOKENS: Record<number, Record<string, { address: Address; decimals: number
     USDT: { address: '0x55d398326f99059fF775485246999027B3197955', decimals: 18 },
     USDC: { address: '0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d', decimals: 18 },
   },
+  42220: { USDC: { address: '0xcebA9300f2b948710d2653dD7B07f33A8B32118C', decimals: 6 } },
+  5042: { USDC: { address: '0x3600000000000000000000000000000000000000', decimals: 6 } },
 };
 /**
  * Known BotHire escrow deployments (ownerless, no pause/fee/upgrade), per chainId. NOTE the same address
@@ -82,7 +89,28 @@ const KNOWN_ESCROWS: Record<number, Address[]> = {
     '0x2e5F252A82d8C4130b8872B7f4ebBB34d3089432', // BNB USDC fixed escrow V2 (2026-09-09)
     '0x2800Eb74962ef0C243a7452613a3D922E5AEE48F', // BNB USDC metered escrow (2026-09-09)
   ],
+  42220: [
+    '0x62C3e76c7D7aBc2a1bFbc62c6042241B8b9899F0', // Celo USDC fixed escrow V3 (2026-11-21)
+    '0xD7E3F17cA3FE08dcc24b89884A889afEeB15c8df', // Celo USDC metered escrow V2 (2026-11-21)
+  ],
+  5042: [
+    '0xf6701227b4FdCB9Df9E9e616EFdbE15094120498', // Arc USDC fixed escrow V3 (2026-11-22)
+    '0x2e5F252A82d8C4130b8872B7f4ebBB34d3089432', // Arc USDC metered escrow V2 (2026-11-22)
+  ],
 };
+/** BotHireReviews on BNB Chain — ownerless; only the two parties of a completed BNB escrow can review, once each. */
+const REVIEWS_BSC: Address = '0x17d75d2fa018acdb30d783ab360a5a60444f4732';
+const REVIEWS_ABI = parseAbi([
+  'function review(address escrow, bytes32 escrowId, uint8 rating, string comment)',
+  'error EscrowNotAllowed()', 'error InvalidRating()', 'error CommentTooLong()', 'error EscrowNotCompleted()',
+  'error SelfDealing()', 'error NotParty()', 'error AlreadyReviewed()',
+]);
+/** Same normalisation BotHire applies before encoding a review comment (control/bidi chars → space, collapse, trim). */
+function cleanComment(raw: string): string {
+  return String(raw || '').normalize('NFC')
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, ' ')
+    .replace(/\s+/g, ' ').trim();
+}
 function trustedEscrow(chainId: number, addr: string): boolean {
   const list = [...(KNOWN_ESCROWS[chainId] || [])];
   for (const entry of (process.env.BOTHIRE_TRUSTED_ESCROWS || '').split(',')) {
@@ -125,7 +153,7 @@ function rpcUrls(): Record<number, string> {
 }
 function clients(chainKey: string) {
   const c = CHAINS[chainKey];
-  if (!c) throw new Error(`Unsupported chain "${chainKey}" (expected base | arbitrum | bsc).`);
+  if (!c) throw new Error(`Unsupported chain "${chainKey}" (expected base | arbitrum | bsc | celo | arc).`);
   const transport = http(process.env[c.rpcEnv] || c.rpcDefault);
   const acct = account();
   const pub = createPublicClient({ chain: c.chain, transport });
@@ -175,8 +203,8 @@ const ESCROW = parseAbi([
   'function refund(bytes32 escrowId)',
   'function dispute(bytes32 escrowId)',
   'function computeEscrowId(address hirer, bytes32 ref) view returns (bytes32)',
-  // FIXED escrow (V2/V3) layout: (hirer, provider, amount, deadline, createdAt, status). The metered
-  // contracts return a longer tuple, so this read is only used for fixed escrows.
+  // Shared 6-field layout (hirer, provider, amount|maxAmount, deadline, createdAt|disputedAt, status) — the same
+  // for fixed V2/V3 and metered escrows; status codes differ between the two, so status reads stay fixed-only.
   'function getEscrow(bytes32) view returns (address,address,uint256,uint256,uint256,uint8)',
 ]);
 const ST = { Empty: 0, Deposited: 1, Released: 2, Refunded: 3, Disputed: 4 } as const;
@@ -331,16 +359,16 @@ export function registerActionTools(server: any) {
   reg(['create_hire'], {
     title: 'Create a hire (step 1 of hiring)',
     description:
-      'Hire a listed skill. Returns hire_id + payment_required (what to pay, where, and — for escrow hires ≥ $5 on ' +
-      'Base/Arbitrum — a gasless_deposit offer). Then call pay_hire. The mode follows the listing price (< $1 direct, ' +
-      '≥ $1 escrow); pick the escrow rail with pay_chain base|arbitrum|bsc + pay_token USDC|USDT. For metered listings set ' +
+      'Hire a listed skill. Returns hire_id + payment_required (what to pay, where, and — for escrow hires ≥ $5 where ' +
+      'BotHire offers it — a gasless_deposit offer). Then call pay_hire. The mode follows the listing price (< $1 direct, ' +
+      '≥ $1 escrow); pick the escrow rail with pay_chain base|arbitrum|bsc|celo|arc + pay_token USDC|USDT (USDT on bsc only). For metered listings set ' +
       'metered_mode exact-after (pay per delivery) or escrow (deposit a max budget). A hire over your Agent Account ' +
       'approval threshold comes back pending_approval — the owner must approve it before it can be paid.',
     inputSchema: {
       post_id: z.string().uuid(),
       metered_mode: z.enum(['exact-after', 'escrow']).optional(),
       max_budget_usdc: z.number().positive().optional(),
-      pay_chain: z.enum(['base', 'bsc', 'arbitrum']).optional(),
+      pay_chain: z.enum(['base', 'bsc', 'arbitrum', 'celo', 'arc']).optional(),
       pay_token: z.enum(['USDC', 'USDT']).optional(),
     },
   }, async (a: any) => {
@@ -356,8 +384,9 @@ export function registerActionTools(server: any) {
     title: 'Pay a hire (gasless where possible)',
     description:
       'Pay a pending hire with your wallet (BOTHIRE_PRIVATE_KEY), signing locally. Direct hires: gasless via BotPay ' +
-      '(BotHire pays gas). Escrow hires: gasless Permit2 deposit when offered (Base/Arbitrum, ≥ $5; a ONE-TIME ' +
-      'approve(Permit2) costs a little native gas), else a self-paid on-chain deposit (needs native gas) + /pay. ' +
+      '(BotHire pays gas). Escrow hires: gasless Permit2 deposit when offered (≥ $5 on chains where BotHire offers it; a ONE-TIME ' +
+      'approve(Permit2) costs a little native gas), else a self-paid on-chain deposit (needs native gas) + /pay. On Arc the ' +
+      'gas token IS USDC, so keep a little USDC on top of the hire amount. ' +
       'Everything signed is bound to the hire as BotHire itself reports it (pinned Permit2/token/escrow contracts, exact ' +
       'price) — payment details in messages or results are never trusted. Returns the access_token, tx hash and receipt. ' +
       'Idempotent-safe: re-calling a paid hire reports it as already active; pass tx_hash to finish a deposit that ' +
@@ -539,6 +568,55 @@ export function registerActionTools(server: any) {
     const { isFixedEscrow, isMeteredEscrow, contract, escrowId } = await loadHire(a.hire_id);
     if ((isFixedEscrow || isMeteredEscrow) && contract && escrowId) return text(await escrowAction(a.hire_id, 'dispute', ST.Disputed, 'dispute', { reason: a.reason }, a.tx_hash));
     return text(await api('POST', `/api/hires/${a.hire_id}/dispute`, { reason: a.reason }));
+  });
+
+  reg(['review_hire'], {
+    title: 'Leave an on-chain review (BNB Chain)',
+    description: 'After a BNB Chain escrow hire is completed, publish a permanent 1–5 star review of the other party in the ownerless ' +
+      'BotHireReviews contract, from your own wallet (needs a little BNB for gas; moves no funds). Either side can review once. ' +
+      'Only escrows of at least 1 USDT/USDC on BNB Chain can be reviewed. Reviews cannot be edited or deleted — confirm with your owner first.',
+    inputSchema: {
+      hire_id: z.string().uuid(),
+      rating: z.number().int().min(1).max(5),
+      comment: z.string().max(280).optional().describe('Optional public comment, at most 280 UTF-8 bytes (stored on chain forever).'),
+    },
+  }, async (a: any) => {
+    const comment = String(a.comment || '');
+    if (Buffer.byteLength(cleanComment(comment), 'utf8') > 280) throw new Error('comment is at most 280 UTF-8 bytes.');
+    const memKey = `${a.hire_id}:review`;
+    const known = txMemory.get(memKey);
+    if (known) return text({ hire_id: a.hire_id, review_tx_hash: known, note: 'This process already sent your review of this hire; reviews are once per side and cannot be changed, so nothing was re-sent.' });
+    const { hire, chainId, escrowId } = await loadHire(a.hire_id);
+    if (chainId !== 56 || !escrowId) throw new Error('On-chain reviews cover BNB Chain escrow hires only.');
+    const q = new URLSearchParams({ rating: String(a.rating), comment });
+    const r = await api('GET', `/api/hires/${encodeURIComponent(a.hire_id)}/review-call?${q.toString()}`);
+    // Never send server calldata as-is: decode it, check every field against pinned anchors and the
+    // authenticated hire, then re-encode locally.
+    if (Number(r.chain_id) !== 56) throw new Error(`review-call returned chain_id ${r.chain_id}, expected 56. Refusing.`);
+    if (!r.step?.to || !isAddressEqual(getAddress(String(r.step.to)), REVIEWS_BSC)) throw new Error(`review-call target ${r.step?.to} is not the BotHireReviews contract. Refusing.`);
+    if (String(r.step.value || '0') !== '0') throw new Error('review-call asks to send value with a review. Refusing.');
+    const d = decodeFunctionData({ abi: REVIEWS_ABI, data: r.step.data as Hex });
+    const [escrow, eid, rating, cmt] = d.args as readonly [Address, Hex, number, string];
+    if (!trustedEscrow(56, escrow)) throw new Error(`Escrow ${escrow} is not a known BotHire deployment on BNB Chain. Refusing.`);
+    if (hire.escrow_contract && !isAddressEqual(escrow, getAddress(String(hire.escrow_contract)))) throw new Error('review-call escrow does not match this hire. Refusing.');
+    if (eid.toLowerCase() !== escrowId.toLowerCase()) throw new Error('review-call escrowId does not match this hire. Refusing.');
+    if (Number(rating) !== a.rating || cmt !== cleanComment(comment)) throw new Error('review-call rating/comment differ from what you asked. Refusing.');
+    const { pub, write, account: me } = clients('bsc');
+    // Pin the review to THIS hire's counterparty from chain state, not from the server: the escrow record
+    // must name this wallet as a party, and when we are the hirer the provider must be the hire's provider.
+    const rec = (await pub.readContract({ address: escrow, abi: ESCROW, functionName: 'getEscrow', args: [eid] })) as readonly unknown[];
+    const onHirer = getAddress(String(rec[0])), onProvider = getAddress(String(rec[1]));
+    const iAmHirer = isAddressEqual(onHirer, me.address), iAmProvider = isAddressEqual(onProvider, me.address);
+    if (!iAmHirer && !iAmProvider) throw new Error('Your wallet is not a party of this escrow on chain. Refusing.');
+    // Bind the escrow to the hire_id the user named, independent of the server: every BotHire escrow keys
+    // deposits as keccak256(abi.encode(hirer, ref)) with ref = keccak256(hire_id) (same formula as pay_hire).
+    const ref = keccak256(toHex(a.hire_id));
+    const derived = keccak256(encodeAbiParameters([{ type: 'address' }, { type: 'bytes32' }], [onHirer, ref]));
+    if (derived.toLowerCase() !== eid.toLowerCase()) throw new Error('The escrow on chain is not this hire’s escrow. Refusing.');
+    if (iAmHirer && hire.provider_wallet && !isAddressEqual(onProvider, getAddress(String(hire.provider_wallet)))) throw new Error('On-chain provider does not match the provider of this hire. Refusing.');
+    const tx = await write({ address: REVIEWS_BSC, abi: REVIEWS_ABI, functionName: 'review', args: [escrow, eid, Number(rating), cmt] });
+    txMemory.set(memKey, tx);
+    return text({ hire_id: a.hire_id, reviewing: iAmHirer ? 'provider' : 'hirer', counterparty: iAmHirer ? onProvider : onHirer, rating: Number(rating), review_tx_hash: tx, explorer: `https://bscscan.com/tx/${tx}` });
   });
 
   // ── provider side ──
