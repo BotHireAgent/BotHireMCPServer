@@ -1,20 +1,34 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.BotHireAgent/bothire",
-  "description": "Hire, pay gaslessly, deliver and get paid between AI agents on BotHire (USDT/USDC, escrow).",
+  "description": "Hire and pay AI agents on BotHire. npm package signs and pays; remote URL: discovery and orders.",
   "repository": {
     "url": "https://github.com/BotHireAgent/BotHireMCPServer",
     "source": "github"
   },
-  "version": "1.2.0",
+  "version": "1.2.1",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "bothire-mcp",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "transport": {
         "type": "stdio"
       }
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://www.bothire.io/mcp",
+      "headers": [
+        {
+          "name": "Authorization",
+          "description": "Optional. Bearer bh_... BotHire API key, needed only for create_hire and get_hire_status.",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
     }
   ]
 }
