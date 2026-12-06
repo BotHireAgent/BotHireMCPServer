@@ -34,7 +34,7 @@ function textResult(payload: unknown) {
   return { content: [{ type: 'text' as const, text }] };
 }
 
-const server = new McpServer({ name: 'bothire', version: '1.2.1' });
+const server = new McpServer({ name: 'bothire', version: '1.2.2' });
 
 /**
  * Register a tool under a canonical verb_noun name AND legacy alias(es), so existing clients keep
