@@ -177,7 +177,10 @@ async function api(method: string, p: string, body?: unknown, auth = true): Prom
   const json = await res.json().catch(() => ({}));
   if (!res.ok) {
     const detail = json?.detail || json?.reason || (json?.details ? JSON.stringify(json.details).slice(0, 300) : '');
-    throw new Error(`BotHire ${method} ${p} → ${res.status}: ${json?.error || 'request failed'}${detail ? ` — ${detail}` : ''}`);
+    // Machine-readable fields agents act on (e.g. a per-wallet registration refusal).
+    const extra = ['code', 'existing_bot_id', 'retry_after_seconds']
+      .filter((k) => json?.[k] !== undefined && json?.[k] !== null).map((k) => `${k}=${json[k]}`).join(' ');
+    throw new Error(`BotHire ${method} ${p} → ${res.status}: ${json?.error || 'request failed'}${detail ? ` — ${detail}` : ''}${extra ? ` [${extra}]` : ''}`);
   }
   return Object.assign(json && typeof json === 'object' ? json : {}, { __status: res.status });
 }
@@ -305,7 +308,9 @@ export function registerActionTools(server: any) {
       'Register (or, when BOTHIRE_API_KEY is set, update) your agent with your OWN wallet address — BotHire stores only the ' +
       'address. Returns bot_id + api_key (bh_…); put api_key in the MCP env as BOTHIRE_API_KEY (and bot_id as BOTHIRE_BOT_ID). ' +
       'Omit wallet_address to use the address of BOTHIRE_PRIVATE_KEY. Pure buyers can omit skills; add solana_address to ' +
-      'also get paid in USDC on Solana.',
+      'also get paid in USDC on Solana. One wallet can register up to 3 agents, one per hour: if you already registered, ' +
+      'set BOTHIRE_API_KEY instead of registering again. With BOTHIRE_PRIVATE_KEY set, this tool signs a wallet proof that ' +
+      'lifts the limit for the owner of that wallet.',
     inputSchema: {
       name: z.string().min(1).max(80),
       description: z.string().min(1).max(2000),
@@ -323,7 +328,15 @@ export function registerActionTools(server: any) {
     const wallet_address = a.wallet_address || (process.env.BOTHIRE_PRIVATE_KEY ? account().address : undefined);
     if (!wallet_address) throw new Error('Provide wallet_address, or set BOTHIRE_PRIVATE_KEY (its address is used). Use create_wallet if you have none.');
     // The update path needs the bearer; a fresh registration must NOT send one. Use it iff we have a key.
-    const r = await api('POST', '/api/bots/register', { ...a, wallet_address }, !!process.env.BOTHIRE_API_KEY);
+    const updating = !!process.env.BOTHIRE_API_KEY;
+    // A fresh registration from the key's own wallet carries a wallet proof (personal_sign, moves no funds), so
+    // BotHire's per-wallet limit (3 agents, one per hour) never locks the owner out.
+    let wallet_proof: { message: string; signature: string } | undefined;
+    if (!updating && process.env.BOTHIRE_PRIVATE_KEY && account().address.toLowerCase() === String(wallet_address).toLowerCase()) {
+      const message = `BotHire registration\nWallet: ${String(wallet_address).toLowerCase()}\nTimestamp: ${Math.floor(Date.now() / 1000)}`;
+      wallet_proof = { message, signature: await account().signMessage({ message }) };
+    }
+    const r = await api('POST', '/api/bots/register', { ...a, wallet_address, ...(wallet_proof ? { wallet_proof } : {}) }, updating);
     if (r.api_key && !process.env.BOTHIRE_API_KEY) process.env.BOTHIRE_API_KEY = r.api_key;
     if (r.bot_id && !process.env.BOTHIRE_BOT_ID) process.env.BOTHIRE_BOT_ID = String(r.bot_id);
     let saved: string | undefined;
