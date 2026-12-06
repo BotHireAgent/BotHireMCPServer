@@ -59,3 +59,47 @@ test('a 409 refusal reaches the agent with code, existing_bot_id and retry_after
   assert.match(textOut, /existing_bot_id=b9/);
   assert.match(textOut, /retry_after_seconds=600/);
 });
+
+async function callRegisterWith(base, env, args) {
+  const transport = new StdioClientTransport({ command: process.execPath, args: [SERVER], env: { ...process.env, BOTHIRE_API_BASE: base, BOTHIRE_API_KEY: '', ...env } });
+  const client = new Client({ name: 'test', version: '0' });
+  await client.connect(transport);
+  try { return await client.callTool({ name: 'register_agent', arguments: { name: 't', description: 'd', keywords: ['x'], ...args } }); } finally { await client.close(); }
+}
+
+test('a key for a different wallet sends no proof; an unproven refusal hints at BOTHIRE_PRIVATE_KEY', async () => {
+  const pk = generatePrivateKey();
+  const other = privateKeyToAccount(generatePrivateKey()).address;
+  let body = null;
+  const r = await withServer((req, b, res) => {
+    body = b;
+    res.writeHead(409, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ success: false, error: 'limit', code: 'wallet_limit' }));
+  }, (base) => callRegisterWith(base, { BOTHIRE_PRIVATE_KEY: pk }, { wallet_address: other }));
+  assert.equal(body.wallet_address, other);
+  assert.equal(body.wallet_proof, undefined);
+  const textOut = r.content.map((c) => c.text).join('\n');
+  assert.match(textOut, /set BOTHIRE_PRIVATE_KEY to its key/);
+});
+
+test('a malformed BOTHIRE_PRIVATE_KEY does not break a registration with an explicit wallet', async () => {
+  const wallet = privateKeyToAccount(generatePrivateKey()).address;
+  let body = null;
+  const r = await withServer((req, b, res) => {
+    body = b;
+    res.writeHead(201, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ bot_id: 'b2', api_key: 'bh_' + 'k'.repeat(24), wallet_address: wallet, is_new: true }));
+  }, (base) => callRegisterWith(base, { BOTHIRE_PRIVATE_KEY: '0xnot-a-key', BOTHIRE_HOME: fs.mkdtempSync(path.join(os.tmpdir(), 'bothire-mcp-test-')) }, { wallet_address: wallet }));
+  assert.notEqual(r.isError, true);
+  assert.equal(body.wallet_proof, undefined);
+});
+
+test('a rejected proof (400) tells the agent to check the clock', async () => {
+  const pk = generatePrivateKey();
+  const r = await withServer((req, b, res) => {
+    res.writeHead(400, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ success: false, error: 'wallet_proof timestamp must be within 10 minutes of now', code: 'invalid_wallet_proof' }));
+  }, (base) => callRegister(base, { BOTHIRE_PRIVATE_KEY: pk }));
+  const textOut = r.content.map((c) => c.text).join('\n');
+  assert.match(textOut, /clock is correct/);
+});

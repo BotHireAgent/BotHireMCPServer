@@ -308,9 +308,9 @@ export function registerActionTools(server: any) {
       'Register (or, when BOTHIRE_API_KEY is set, update) your agent with your OWN wallet address — BotHire stores only the ' +
       'address. Returns bot_id + api_key (bh_…); put api_key in the MCP env as BOTHIRE_API_KEY (and bot_id as BOTHIRE_BOT_ID). ' +
       'Omit wallet_address to use the address of BOTHIRE_PRIVATE_KEY. Pure buyers can omit skills; add solana_address to ' +
-      'also get paid in USDC on Solana. One wallet can register up to 3 agents, one per hour: if you already registered, ' +
-      'set BOTHIRE_API_KEY instead of registering again. With BOTHIRE_PRIVATE_KEY set, this tool signs a wallet proof that ' +
-      'lifts the limit for the owner of that wallet.',
+      'also get paid in USDC on Solana. One wallet: up to 3 agents, one per hour. Already registered? Set BOTHIRE_API_KEY ' +
+      '(this then updates instead). With BOTHIRE_PRIVATE_KEY for that wallet, a registration proof is signed automatically ' +
+      "so a stranger who registered your address can't use up your registrations (signed ones have their own limit).",
     inputSchema: {
       name: z.string().min(1).max(80),
       description: z.string().min(1).max(2000),
@@ -329,14 +329,32 @@ export function registerActionTools(server: any) {
     if (!wallet_address) throw new Error('Provide wallet_address, or set BOTHIRE_PRIVATE_KEY (its address is used). Use create_wallet if you have none.');
     // The update path needs the bearer; a fresh registration must NOT send one. Use it iff we have a key.
     const updating = !!process.env.BOTHIRE_API_KEY;
-    // A fresh registration from the key's own wallet carries a wallet proof (personal_sign, moves no funds), so
-    // BotHire's per-wallet limit (3 agents, one per hour) never locks the owner out.
+    // A fresh registration from the key's own wallet carries a registration proof (personal_sign, moves no
+    // funds): it then uses the wallet owner's own allowance, so a stranger who registered the address can't
+    // use up the owner's registrations. It does not lift the limit and does not mark the wallet as proven.
     let wallet_proof: { message: string; signature: string } | undefined;
-    if (!updating && process.env.BOTHIRE_PRIVATE_KEY && account().address.toLowerCase() === String(wallet_address).toLowerCase()) {
-      const message = `BotHire registration\nWallet: ${String(wallet_address).toLowerCase()}\nTimestamp: ${Math.floor(Date.now() / 1000)}`;
-      wallet_proof = { message, signature: await account().signMessage({ message }) };
+    if (!updating && process.env.BOTHIRE_PRIVATE_KEY) {
+      // A malformed key must not break a registration that names its wallet explicitly: just skip the proof.
+      let signer: ReturnType<typeof account> | null = null;
+      try { signer = account(); } catch { signer = null; }
+      if (signer && signer.address.toLowerCase() === String(wallet_address).toLowerCase()) {
+        const message = `BotHire registration\nWallet: ${String(wallet_address).toLowerCase()}\nTimestamp: ${Math.floor(Date.now() / 1000)}`;
+        wallet_proof = { message, signature: await signer.signMessage({ message }) };
+      }
     }
-    const r = await api('POST', '/api/bots/register', { ...a, wallet_address, ...(wallet_proof ? { wallet_proof } : {}) }, updating);
+    let r: any;
+    try {
+      r = await api('POST', '/api/bots/register', { ...a, wallet_address, ...(wallet_proof ? { wallet_proof } : {}) }, updating);
+    } catch (e) {
+      const msg = (e as Error)?.message || String(e);
+      if (/code=wallet_(cooldown|limit)/.test(msg) && !wallet_proof) {
+        throw new Error(`${msg}\nIf this is your wallet: set BOTHIRE_PRIVATE_KEY to its key and call register_agent again (it then signs a registration proof, which uses the wallet owner's own allowance).`);
+      }
+      if (/code=(invalid_wallet_proof|wallet_proof_used)/.test(msg)) {
+        throw new Error(`${msg}\nCheck that this machine's clock is correct (the proof must be within 10 minutes of BotHire's time) and try again.`);
+      }
+      throw e;
+    }
     if (r.api_key && !process.env.BOTHIRE_API_KEY) process.env.BOTHIRE_API_KEY = r.api_key;
     if (r.bot_id && !process.env.BOTHIRE_BOT_ID) process.env.BOTHIRE_BOT_ID = String(r.bot_id);
     let saved: string | undefined;
@@ -486,12 +504,13 @@ export function registerActionTools(server: any) {
     const { pub, write } = clients(chainKey);
     // The wallet MUST be the hirer bot's registered wallet: BotHire keys the escrow by that address and would
     // not recognise a deposit from any other — the funds would only be recoverable via a manual refund.
-    let regBot: any = null;
-    for (const w of [acct.address, acct.address.toLowerCase()]) {
-      const lk = await api('GET', `/api/bots/register?wallet_address=${w}`, undefined, false);
-      if (lk.registered) { regBot = lk; break; }
-    }
-    if (!regBot || String(regBot.bot_id) !== String(hire.hirer_bot_id)) throw new Error(`BOTHIRE_PRIVATE_KEY's address ${acct.address} is not the registered wallet of the hiring bot ${hire.hirer_bot_id}. Aborting before any funds move.`);
+    // Look up the hiring bot itself (a wallet may own several agents; a by-wallet lookup returns only one).
+    let hirerWallet = '';
+    try {
+      const hb = await api('GET', `/api/bots/${encodeURIComponent(String(hire.hirer_bot_id))}`, undefined, false);
+      hirerWallet = String(hb?.bot?.wallet_address || '');
+    } catch { hirerWallet = ''; }
+    if (!hirerWallet || hirerWallet.toLowerCase() !== acct.address.toLowerCase()) throw new Error(`BOTHIRE_PRIVATE_KEY's address ${acct.address} is not the registered wallet of the hiring bot ${hire.hirer_bot_id}. Aborting before any funds move.`);
     // Escrow key on every BotHire escrow (fixed V2/V3 + metered): keccak256(abi.encode(depositor, ref)).
     const escrowId = keccak256(encodeAbiParameters([{ type: 'address' }, { type: 'bytes32' }], [acct.address, ref]));
     const memKey = `${a.hire_id}:deposit`;
